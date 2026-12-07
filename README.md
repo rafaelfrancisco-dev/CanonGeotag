@@ -41,6 +41,8 @@ A camera that Canon Camera Connect already has connected doesn't advertise. The 
 
 Significant-location-change monitoring also wakes or relaunches the app after the phone moves about 500 m.
 
+When the camera connects and accepts location, the app posts a notification ("EOS R7 connected – Geotagging is on") so you know photos are being tagged. iOS shows it only while the app isn't open on screen, and each connection replaces the previous one.
+
 ### Time handling
 
 - **The location timestamp is absolute UTC.** A Unix time has no time zone, so crossing zones never affects the packet. The R7 shows it as *UTC* in its shooting info and stores it as the EXIF GPS date/time.

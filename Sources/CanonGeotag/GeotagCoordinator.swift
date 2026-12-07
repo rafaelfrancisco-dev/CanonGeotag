@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UserNotifications
 import CanonProtocol
 
 enum ConnectionState: Equatable {
@@ -275,6 +276,7 @@ final class GeotagCoordinator {
                             geoEnabled = true
                             state = .connected(geotagging: true)
                             record("Camera accepted location")
+                            notifyGeotagging()
                             if let fix = location.latest { await send(fix, over: link, force: true) }
                             refreshLocation()
                         case .other(let byte):
@@ -306,6 +308,17 @@ final class GeotagCoordinator {
             state = .failed(error.localizedDescription)
             if case BLEError.pairingRejected = error { forgetCamera() }
         }
+    }
+
+    /// Confirms the camera is connected and tagging photos. iOS shows it only
+    /// while the app isn't in the foreground, where the status is already visible.
+    /// The fixed identifier replaces the previous connection's notification.
+    private func notifyGeotagging() {
+        let content = UNMutableNotificationContent()
+        content.title = "\(cameraName ?? "Camera") connected"
+        content.body = "Geotagging is on. Photos will be tagged with your location."
+        let request = UNNotificationRequest(identifier: "cameraConnected", content: content, trigger: nil)
+        Task { try? await UNUserNotificationCenter.current().add(request) }
     }
 
     private func isFresh(_ fix: GeoFix) -> Bool {
