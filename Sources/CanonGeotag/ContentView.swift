@@ -1,6 +1,7 @@
 import CoreLocation
 import SwiftUI
 import CanonProtocol
+import GeotagPolicy
 
 struct ContentView: View {
     @Bindable var coordinator: GeotagCoordinator

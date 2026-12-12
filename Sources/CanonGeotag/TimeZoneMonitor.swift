@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import UIKit
 import UserNotifications
+import GeotagPolicy
 
 /// Tracks whether the paired camera's time zone setting still matches the phone.
 ///
@@ -17,7 +18,7 @@ final class TimeZoneMonitor {
     private(set) var phoneZone = TimeZone.current
 
     var needsCameraUpdate: Bool {
-        cameraOffset.map { $0 != phoneZone.secondsFromGMT() } ?? false
+        TimeZonePolicy.needsCameraUpdate(cameraOffset: cameraOffset, phoneOffset: phoneZone.secondsFromGMT())
     }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
@@ -66,7 +67,9 @@ final class TimeZoneMonitor {
     private func check() async {
         refreshPhoneZone()
         let offset = phoneZone.secondsFromGMT()
-        guard needsCameraUpdate, defaults.object(forKey: Keys.notifiedOffset) as? Int != offset else { return }
+        let notified = defaults.object(forKey: Keys.notifiedOffset) as? Int
+        guard TimeZonePolicy.shouldNotify(cameraOffset: cameraOffset, phoneOffset: offset, notifiedOffset: notified)
+        else { return }
         defaults.set(offset, forKey: Keys.notifiedOffset)
 
         let content = UNMutableNotificationContent()
@@ -90,12 +93,8 @@ final class TimeZoneMonitor {
 
     // MARK: Formatting
 
-    /// "UTC+5:30", matching the camera's Date/Time/Zone menu (Foundation would say "GMT").
-    static func offsetText(_ seconds: Int) -> String {
-        let minutes = abs(seconds) / 60
-        let text = "UTC\(seconds < 0 ? "−" : "+")\(minutes / 60)"
-        return minutes % 60 == 0 ? text : text + String(format: ":%02d", minutes % 60)
-    }
+    /// "UTC+5:30", matching the camera's Date/Time/Zone menu.
+    static func offsetText(_ seconds: Int) -> String { TimeZonePolicy.offsetText(seconds) }
 
     /// Localized city for a zone, e.g. "Lisbon".
     static func city(_ zone: TimeZone) -> String {

@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import UserNotifications
 import CanonProtocol
+import GeotagPolicy
 
 enum ConnectionState: Equatable {
     case noCamera
@@ -67,10 +68,6 @@ final class GeotagCoordinator {
 
     /// Name the camera shows for this phone.
     private static let deviceName = "CanonGeotag"
-    private static let staleFix: TimeInterval = 5 * 60
-    private static let goodAccuracy = 100.0
-    private static let minimumMove = 15.0
-    private static let resendInterval: TimeInterval = 60
 
     private nonisolated enum SessionInput: Sendable {
         case indication(Data)
@@ -224,9 +221,10 @@ final class GeotagCoordinator {
             // Canon Camera Connect's Bluetooth bond). Such a camera accepts the
             // phone without asking and usually sends no result, so only a
             // rejection stops the session.
-            if try await firstPairResult(pairing, within: .seconds(3)) == .rejected {
-                throw BLEError.pairingRejected
-            }
+            let result: PairResult?
+            do { result = try await firstPairResult(in: pairing, within: .seconds(3)) }
+            catch is PairingStreamEnded { throw BLEError.disconnected } // link invalidated
+            if result == .rejected { throw BLEError.pairingRejected }
 
             let geo = try await link.indications(from: CanonUUID.geoIndication)
             for write in Handshake.finish { try await link.write(write) }
@@ -246,12 +244,10 @@ final class GeotagCoordinator {
                 // Starts GPS per `mode` unless it's running or the last fix is still good.
                 @MainActor func refreshLocation(force: Bool = false) {
                     guard geoEnabled, gps == nil else { return }
-                    switch mode {
-                    case .significantOnly:
+                    switch FixPolicy.gpsAction(mode: mode, latest: location.latest, force: force, now: .now) {
+                    case nil:
                         return
-                    case .hybrid where !force && location.latest.map(isFresh) == true:
-                        return
-                    case .hybrid:
+                    case .preciseFix:
                         gps = Task {
                             await location.preciseFix()
                             input.yield(.gpsFinished)
@@ -290,7 +286,7 @@ final class GeotagCoordinator {
                         guard geoEnabled else { break }
                         await send(fix, over: link)
                         // A coarse fix in hybrid mode is a significant change: refine it.
-                        if mode == .hybrid, fix.horizontalAccuracy > Self.goodAccuracy { refreshLocation(force: true) }
+                        if FixPolicy.needsRefinement(fix, mode: mode) { refreshLocation(force: true) }
 
                     case .gpsFinished:
                         gps = nil
@@ -330,19 +326,10 @@ final class GeotagCoordinator {
 
     private static let connectedNotification = "cameraConnected"
 
-    private func isFresh(_ fix: GeoFix) -> Bool {
-        fix.horizontalAccuracy <= Self.goodAccuracy && Date.now.timeIntervalSince(fix.timestamp) < Self.staleFix
-    }
-
-    /// Writes a fix unless it adds nothing over the last one sent
-    /// (continuous GPS produces about one fix per second).
+    /// Writes a fix unless it adds nothing over the last one sent (see `FixPolicy.shouldSend`).
     private func send(_ fix: GeoFix, over link: PeripheralLink, force: Bool = false) async {
-        if !force, let lastSent, let lastSentDate,
-           fix.distance(to: lastSent) < Self.minimumMove,
-           fix.horizontalAccuracy >= lastSent.horizontalAccuracy,
-           Date.now.timeIntervalSince(lastSentDate) < Self.resendInterval {
-            return
-        }
+        guard FixPolicy.shouldSend(fix, lastSent: lastSent, lastSentDate: lastSentDate, now: .now, force: force)
+        else { return }
         do {
             try await link.write(GeoPacket.encode(fix, sentAt: .now), to: CanonUUID.geoData)
             lastSent = fix
@@ -352,26 +339,6 @@ final class GeotagCoordinator {
                 + "±\(Int(fix.horizontalAccuracy)) m")
         } catch {
             record("Send failed: \(error.localizedDescription)")
-        }
-    }
-
-    /// The camera's pairing result, or `nil` if it sends none within `limit`.
-    /// Throws if the camera disconnects first.
-    private func firstPairResult(_ stream: AsyncStream<Data>, within limit: Duration) async throws -> PairResult? {
-        try await withThrowingTaskGroup(of: PairResult?.self) { group in
-            group.addTask {
-                for await data in stream {
-                    if let result = PairResult(indication: data) { return result }
-                }
-                try Task.checkCancellation()
-                throw BLEError.disconnected // stream ended: link invalidated
-            }
-            group.addTask {
-                try? await Task.sleep(for: limit)
-                return nil
-            }
-            defer { group.cancelAll() }
-            return try await group.next() ?? nil
         }
     }
 

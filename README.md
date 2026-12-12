@@ -72,7 +72,10 @@ When the camera connects and accepts location, the app posts a notification ("EO
 ```
 Package.swift                 App package (xtool)
 xtool.yml / Info.plist        Bundle ID, background modes, usage strings
-Packages/CanonProtocol/       Pure-Swift protocol: UUIDs, packet encoding, handshake (+ Swift Testing tests)
+Packages/CanonProtocol/       Local package with two libraries, both tested with Swift Testing on macOS:
+  CanonProtocol               Pure-Swift protocol: UUIDs, packet encoding, handshake
+  GeotagPolicy                The app's decisions: when to send a fix, when to run GPS, pairing
+                              timeout, time-zone reminders, location modes
 Sources/CanonGeotag/
   AppDelegate.swift           Recreates managers on every (background) launch
   CameraBLEManager.swift      CBCentralManager, state restoration, pending connects, pairing scan
@@ -88,7 +91,7 @@ Sources/CanonGeotag/
 
 ```sh
 xtool dev run                                      # build, sign and install on a connected iPhone
-(cd Packages/CanonProtocol && swift test)          # protocol unit tests (macOS)
+(cd Packages/CanonProtocol && swift test)          # protocol and policy unit tests (macOS)
 ```
 
 ## Using it

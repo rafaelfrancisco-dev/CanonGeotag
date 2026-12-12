@@ -24,6 +24,7 @@ let package = Package(
             name: "CanonGeotag",
             dependencies: [
                 .product(name: "CanonProtocol", package: "CanonProtocol"),
+                .product(name: "GeotagPolicy", package: "CanonProtocol"),
             ],
             swiftSettings: [
                 .defaultIsolation(MainActor.self),

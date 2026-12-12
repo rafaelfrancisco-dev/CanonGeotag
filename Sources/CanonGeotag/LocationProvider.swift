@@ -1,33 +1,7 @@
 import CoreLocation
 import Observation
 import CanonProtocol
-
-nonisolated enum LocationMode: String, CaseIterable, Identifiable, Sendable {
-    /// Significant changes, plus a short GPS fix when the camera connects or asks.
-    case hybrid
-    /// Significant changes only: lowest battery, roughly 500 m accuracy.
-    case significantOnly
-    /// Full GPS while the camera is connected.
-    case continuous
-
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .hybrid: "Balanced"
-        case .significantOnly: "Battery saver"
-        case .continuous: "Precise"
-        }
-    }
-
-    var summary: String {
-        switch self {
-        case .hybrid: "Low-power tracking, with a short GPS fix when the camera connects or you've moved."
-        case .significantOnly: "Low-power tracking only. Accuracy is about 500 m."
-        case .continuous: "GPS stays on while the camera is connected. Uses the most battery."
-        }
-    }
-}
+import GeotagPolicy
 
 /// Supplies `GeoFix`es from significant-location-change monitoring (always
 /// on; it also relaunches the app in the background) and from on-demand GPS
@@ -156,11 +130,4 @@ extension LocationProvider: CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: any Error) {}
-}
-
-extension GeoFix {
-    func distance(to other: GeoFix) -> CLLocationDistance {
-        CLLocation(latitude: latitude, longitude: longitude)
-            .distance(from: CLLocation(latitude: other.latitude, longitude: other.longitude))
-    }
 }
