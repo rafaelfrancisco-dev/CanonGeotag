@@ -198,6 +198,7 @@ final class GeotagCoordinator {
         session = nil
         sessionInput?.finish()
         sessionInput = nil
+        clearGeotaggingNotification()
     }
 
     // MARK: Camera session
@@ -317,9 +318,17 @@ final class GeotagCoordinator {
         let content = UNMutableNotificationContent()
         content.title = "\(cameraName ?? "Camera") connected"
         content.body = "Geotagging is on. Photos will be tagged with your location."
-        let request = UNNotificationRequest(identifier: "cameraConnected", content: content, trigger: nil)
+        let request = UNNotificationRequest(identifier: Self.connectedNotification, content: content, trigger: nil)
         Task { try? await UNUserNotificationCenter.current().add(request) }
     }
+
+    /// Removes the connected notification once the camera is gone, so it never
+    /// claims geotagging is on when it isn't.
+    private func clearGeotaggingNotification() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.connectedNotification])
+    }
+
+    private static let connectedNotification = "cameraConnected"
 
     private func isFresh(_ fix: GeoFix) -> Bool {
         fix.horizontalAccuracy <= Self.goodAccuracy && Date.now.timeIntervalSince(fix.timestamp) < Self.staleFix
