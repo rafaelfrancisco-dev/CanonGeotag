@@ -1,5 +1,6 @@
 import CoreBluetooth
 import Observation
+import UIKit
 import CanonProtocol
 
 nonisolated struct DiscoveredCamera: Identifiable, Hashable, Sendable {
@@ -37,6 +38,7 @@ final class CameraBLEManager: NSObject {
     }
 
     static let restoreIdentifier = "com.rafaelfrancisco.CanonGeotag.central"
+    private static let canonService = CBUUID(string: CanonUUID.primaryService)
 
     private(set) var power: BluetoothPower = .unknown
     private(set) var isScanning = false
@@ -54,6 +56,8 @@ final class CameraBLEManager: NSObject {
     /// The paired camera, while waiting for it to turn on.
     @ObservationIgnored private var watchedID: UUID?
     @ObservationIgnored private var lastStatus: CameraStatus?
+    /// Don't connect until the watched camera has reported it's off.
+    @ObservationIgnored private var awaitingPowerCycle = false
 
     override init() {
         (events, eventContinuation) = AsyncStream.makeStream(of: Event.self)
@@ -88,15 +92,17 @@ final class CameraBLEManager: NSObject {
     }
 
     /// Waits for the camera to turn on, then connects. Survives suspension and
-    /// termination through state restoration.
-    func watch(for id: UUID) {
+    /// termination through state restoration. With `afterPowerCycle`, waits
+    /// for the camera to be switched off and on again first.
+    func watch(for id: UUID, afterPowerCycle: Bool = false) {
         watchedID = id
         lastStatus = nil
+        awaitingPowerCycle = afterPowerCycle
         guard let central, central.state == .poweredOn else { return }
         // A camera another app (Canon Camera Connect) has connected is on, but
         // doesn't advertise.
-        let service = CBUUID(string: CanonUUID.primaryService)
-        if central.retrieveConnectedPeripherals(withServices: [service]).contains(where: { $0.identifier == id }) {
+        if !afterPowerCycle,
+           central.retrieveConnectedPeripherals(withServices: [Self.canonService]).contains(where: { $0.identifier == id }) {
             stopWatching()
             connect(to: id)
             return
@@ -111,12 +117,12 @@ final class CameraBLEManager: NSObject {
 
     /// Scans for the Canon service. While pairing, the unfiltered pairing scan
     /// covers it. In the background iOS reports each peripheral only once per
-    /// scan, so the scan is restarted after every "off" advertisement to hear
-    /// the next one.
+    /// scan, so the scan is restarted after every advertisement that doesn't
+    /// lead to a connection, to hear the next one.
     private func startWatchScan() {
         guard let central, central.state == .poweredOn, watchedID != nil, !isScanning else { return }
         central.stopScan()
-        central.scanForPeripherals(withServices: [CBUUID(string: CanonUUID.primaryService)],
+        central.scanForPeripherals(withServices: [Self.canonService],
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
 
@@ -130,7 +136,7 @@ final class CameraBLEManager: NSObject {
 
     func link(for id: UUID) -> PeripheralLink? {
         guard let peripheral = peripherals[id], peripheral.state == .connected else { return nil }
-        if let link = links[id] { return link }
+        if let link = links[id], link.failure == nil { return link }
         let link = PeripheralLink(peripheral: peripheral)
         links[id] = link
         return link
@@ -153,8 +159,7 @@ final class CameraBLEManager: NSObject {
     /// a connected camera stops advertising, so the scan alone never sees it.
     func addConnectedCameras() {
         guard let central, isScanning else { return }
-        let service = CBUUID(string: CanonUUID.primaryService)
-        for peripheral in central.retrieveConnectedPeripherals(withServices: [service])
+        for peripheral in central.retrieveConnectedPeripherals(withServices: [Self.canonService])
         where !discovered.contains(where: { $0.id == peripheral.identifier }) {
             peripherals[peripheral.identifier] = peripheral
             discovered.append(DiscoveredCamera(id: peripheral.identifier, name: peripheral.name ?? "Canon camera",
@@ -220,7 +225,7 @@ extension CameraBLEManager: @MainActor CBCentralManagerDelegate {
         guard isScanning else { return }
         let services = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? peripheral.name ?? ""
-        let isCanon = services.contains(CBUUID(string: CanonUUID.primaryService)) || name.hasPrefix("EOS")
+        let isCanon = services.contains(Self.canonService) || name.hasPrefix("EOS")
         guard isCanon else { return }
 
         peripherals[peripheral.identifier] = peripheral
@@ -241,10 +246,13 @@ extension CameraBLEManager: @MainActor CBCentralManagerDelegate {
             lastStatus = status
             eventContinuation.yield(.status(peripheral.identifier, status))
         }
-        if status.allowsConnecting {
+        if status == .off { awaitingPowerCycle = false }
+        if status.allowsConnecting, !awaitingPowerCycle {
             stopWatching()
             connect(to: peripheral.identifier)
-        } else {
+        } else if UIApplication.shared.applicationState == .background {
+            // Only the background scan coalesces duplicates; in the foreground
+            // restarting it would just churn at the advertising rate.
             startWatchScan()
         }
     }

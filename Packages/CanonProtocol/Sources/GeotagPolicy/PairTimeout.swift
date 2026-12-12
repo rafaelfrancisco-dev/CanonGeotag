@@ -20,7 +20,8 @@ public func firstPairResult(in stream: AsyncStream<Data>, within limit: Duration
             throw PairingStreamEnded()
         }
         group.addTask {
-            try? await Task.sleep(for: limit)
+            // Throws when cancelled, so a cancelled wait never reads as "no result".
+            try await Task.sleep(for: limit)
             return nil
         }
         defer { group.cancelAll() }

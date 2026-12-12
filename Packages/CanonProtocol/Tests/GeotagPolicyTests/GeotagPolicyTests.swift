@@ -16,6 +16,19 @@ private func fix(latOffset: Double = 0, accuracy: Double = 10, age: TimeInterval
 
     @Test func firstFixIsSent() {
         #expect(FixPolicy.shouldSend(fix(), lastSent: nil, lastSentDate: nil, now: now))
+        #expect(FixPolicy.shouldSend(fix(), lastSent: last, lastSentDate: nil, now: now))
+    }
+
+    @Test(arguments: [(0.000130, false), (0.000140, true)]) // ~14.4 m, ~15.6 m
+    func minimumMoveBoundary(latOffset: Double, sends: Bool) {
+        let next = fix(latOffset: latOffset)
+        #expect(FixPolicy.shouldSend(next, lastSent: last, lastSentDate: now, now: now) == sends)
+    }
+
+    @Test func addsInformationMatchesSendRule() {
+        #expect(!FixPolicy.addsInformation(fix(accuracy: 9), over: last, elapsed: 1))
+        #expect(FixPolicy.addsInformation(fix(latOffset: 0.0002), over: last, elapsed: 1))
+        #expect(FixPolicy.addsInformation(last, over: last, elapsed: 60))
     }
 
     @Test func forceAlwaysSends() {
@@ -36,6 +49,11 @@ private func fix(latOffset: Double = 0, accuracy: Double = 10, age: TimeInterval
         #expect(FixPolicy.shouldSend(fix(accuracy: 5), lastSent: last, lastSentDate: now, now: now))
     }
 
+    @Test func accuracyJitterIsSkipped() {
+        // GPS accuracy wobbles a little between fixes while standing still.
+        #expect(!FixPolicy.shouldSend(fix(accuracy: 9), lastSent: last, lastSentDate: now, now: now))
+    }
+
     @Test(arguments: [(59.0, false), (60.0, true), (300.0, true)])
     func resendsAfterInterval(elapsed: TimeInterval, sends: Bool) {
         #expect(FixPolicy.shouldSend(last, lastSent: last, lastSentDate: now.addingTimeInterval(-elapsed),
@@ -52,6 +70,10 @@ private func fix(latOffset: Double = 0, accuracy: Double = 10, age: TimeInterval
     ])
     func freshness(accuracy: Double, age: TimeInterval, fresh: Bool) {
         #expect(FixPolicy.isFresh(fix(accuracy: accuracy, age: age), now: now) == fresh)
+    }
+
+    @Test func invalidAccuracyIsNotFresh() {
+        #expect(!FixPolicy.isFresh(fix(accuracy: -1), now: now))
     }
 
     @Test func batterySaverNeverUsesGPS() {
@@ -105,12 +127,86 @@ private func fix(latOffset: Double = 0, accuracy: Double = 10, age: TimeInterval
         input.finish()
     }
 
+    @Test func cancellationThrowsInsteadOfReturningNoResult() async {
+        let (stream, input) = AsyncStream.makeStream(of: Data.self)
+        let wait = Task { try await firstPairResult(in: stream, within: .seconds(5)) }
+        wait.cancel()
+        await #expect(throws: CancellationError.self) { try await wait.value }
+        input.finish()
+    }
+
     @Test func streamEndingThrows() async {
         let (stream, input) = AsyncStream.makeStream(of: Data.self)
         input.finish()
         await #expect(throws: PairingStreamEnded()) {
             try await firstPairResult(in: stream, within: .seconds(5))
         }
+    }
+}
+
+@Suite struct GPSSchedulerTests {
+    @Test func nothingRunsUntilTheCameraAcceptsLocation() {
+        var gps = GPSScheduler()
+        #expect(gps.modeChanged(to: .continuous, latest: nil, now: now).isEmpty)
+        #expect(gps.received(fix(accuracy: 500), mode: .hybrid, now: now).isEmpty)
+        #expect(gps.enable(mode: .continuous, latest: nil, now: now) == [.start(run: 1, .continuous)])
+    }
+
+    @Test func balancedSkipsGPSWithFreshFix() {
+        var gps = GPSScheduler()
+        #expect(gps.enable(mode: .hybrid, latest: fix(), now: now).isEmpty)
+        #expect(gps.currentRun == nil)
+    }
+
+    @Test func coarseFixIsRefinedOnce() {
+        var gps = GPSScheduler()
+        _ = gps.enable(mode: .hybrid, latest: fix(), now: now)
+        #expect(gps.received(fix(accuracy: 500), mode: .hybrid, now: now) == [.start(run: 1, .preciseFix)])
+        // Already running: no second run.
+        #expect(gps.received(fix(accuracy: 500), mode: .hybrid, now: now).isEmpty)
+        #expect(gps.received(fix(accuracy: 5), mode: .hybrid, now: now).isEmpty)
+    }
+
+    @Test func modeChangeStopsTheRunAndStartsTheNewMode() {
+        var gps = GPSScheduler()
+        _ = gps.enable(mode: .hybrid, latest: nil, now: now)
+        #expect(gps.modeChanged(to: .continuous, latest: nil, now: now)
+            == [.stop(run: 1), .start(run: 2, .continuous)])
+        #expect(gps.modeChanged(to: .significantOnly, latest: nil, now: now) == [.stop(run: 2)])
+        #expect(gps.currentRun == nil)
+    }
+
+    /// The stopped run reports finishing after its replacement started. That
+    /// must not orphan the replacement, which would keep GPS on for good.
+    @Test func lateFinishFromStoppedRunIsIgnored() {
+        var gps = GPSScheduler()
+        _ = gps.enable(mode: .hybrid, latest: nil, now: now)
+        _ = gps.modeChanged(to: .continuous, latest: nil, now: now)
+        gps.finished(run: 1)
+        #expect(gps.currentRun == 2)
+        #expect(gps.modeChanged(to: .significantOnly, latest: nil, now: now) == [.stop(run: 2)])
+    }
+
+    @Test func finishedRunAllowsANewOne() {
+        var gps = GPSScheduler()
+        _ = gps.enable(mode: .hybrid, latest: nil, now: now)
+        gps.finished(run: 1)
+        #expect(gps.currentRun == nil)
+        #expect(gps.received(fix(accuracy: 500), mode: .hybrid, now: now) == [.start(run: 2, .preciseFix)])
+    }
+}
+
+@Suite struct LocationModeTests {
+    /// The raw values are stored in UserDefaults: renaming a case loses the setting.
+    @Test func rawValuesAreStable() {
+        #expect(LocationMode.allCases.map(\.rawValue) == ["hybrid", "significantOnly", "continuous"])
+    }
+}
+
+@Suite struct RetryTests {
+    @Test(arguments: [(0, false), (2, false), (3, true)])
+    func waitsForPowerCycleAfterRepeatedFailures(failures: Int, waits: Bool) {
+        #expect(RetryPolicy.waitsForPowerCycle(afterFailures: failures) == waits)
     }
 }
 
@@ -136,6 +232,8 @@ private func fix(latOffset: Double = 0, accuracy: Double = 10, age: TimeInterval
         (-18_000, "UTC−5"),
         (-12_600, "UTC−3:30"),
         (20_700, "UTC+5:45"),
+        (11_100, "UTC+3:05"), // minutes are zero-padded
+        (3_659, "UTC+1"), // seconds are dropped
     ])
     func offsetText(seconds: Int, text: String) {
         #expect(TimeZonePolicy.offsetText(seconds) == text)

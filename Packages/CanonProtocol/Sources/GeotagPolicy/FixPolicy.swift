@@ -20,21 +20,33 @@ public enum FixPolicy {
     public static let minimumMove = 15.0
     /// Resend the position at least this often, even when it hasn't changed.
     public static let resendInterval: TimeInterval = 60
+    /// A fix must be this much more accurate than the last one sent (as a
+    /// fraction of its accuracy) to count as better. GPS accuracy wobbles by
+    /// a few metres between fixes, which shouldn't each cost a write.
+    public static let accuracyGain = 0.75
 
     /// Good enough that a connecting camera doesn't need a new GPS fix.
+    /// Negative accuracy marks an invalid fix.
     public static func isFresh(_ fix: GeoFix, now: Date) -> Bool {
-        fix.horizontalAccuracy <= goodAccuracy && now.timeIntervalSince(fix.timestamp) < staleFix
+        (0...goodAccuracy).contains(fix.horizontalAccuracy) && now.timeIntervalSince(fix.timestamp) < staleFix
     }
 
     /// Whether to write `fix`. A fix is skipped only if it adds nothing over
-    /// the last one sent (continuous GPS produces about one fix per second):
-    /// it's close by, no more accurate, and the last send was recent.
+    /// the last one sent (see `addsInformation`).
     public static func shouldSend(_ fix: GeoFix, lastSent: GeoFix?, lastSentDate: Date?, now: Date,
                                   force: Bool = false) -> Bool {
         guard !force, let lastSent, let lastSentDate else { return true }
-        return fix.distance(to: lastSent) >= minimumMove
-            || fix.horizontalAccuracy < lastSent.horizontalAccuracy
-            || now.timeIntervalSince(lastSentDate) >= resendInterval
+        return addsInformation(fix, over: lastSent, elapsed: now.timeIntervalSince(lastSentDate))
+    }
+
+    /// Whether `fix` tells the camera something `previous`, `elapsed` seconds
+    /// older, didn't: it moved, it's clearly more accurate, or it's time to
+    /// repeat the position anyway. Continuous GPS produces about one fix a
+    /// second, and most add nothing.
+    public static func addsInformation(_ fix: GeoFix, over previous: GeoFix, elapsed: TimeInterval) -> Bool {
+        fix.distance(to: previous) >= minimumMove
+            || fix.horizontalAccuracy < previous.horizontalAccuracy * accuracyGain
+            || elapsed >= resendInterval
     }
 
     /// A coarse fix in Balanced mode is a significant change: refine it with GPS.

@@ -41,8 +41,8 @@ public enum CanonUUID {
 ///     a9 01  01 f7 32 35 26  05   switched off (sparse, ~1 every 30–70 s)
 ///     a9 01  01 f7 32 35 26  02   switched on  (~4 per second)
 ///
-/// `a9 01` is Canon's company ID (0x01A9, little-endian). The last byte is
-/// the status.
+/// `a9 01` is Canon's company ID (0x01A9, little-endian). The status is
+/// byte 7, the last one in the captured data; any bytes after it are ignored.
 public enum CameraStatus: Sendable, Equatable {
     case off
     case on
@@ -69,7 +69,7 @@ public enum CameraStatus: Sendable, Equatable {
 }
 
 /// A position to send to the camera.
-public struct GeoFix: Sendable, Hashable, Codable {
+public struct GeoFix: Sendable, Hashable {
     public var latitude: Double
     public var longitude: Double
     /// Metres above sea level; `nil` when unknown.
@@ -85,6 +85,13 @@ public struct GeoFix: Sendable, Hashable, Codable {
         self.horizontalAccuracy = horizontalAccuracy
         self.timestamp = timestamp
     }
+
+    /// Finite coordinates within ±90° and ±180°, with a non-negative accuracy.
+    /// Only valid fixes can be encoded faithfully.
+    public var isValid: Bool {
+        (-90...90).contains(latitude) && (-180...180).contains(longitude) && horizontalAccuracy >= 0
+            && (altitude?.isFinite ?? true)
+    }
 }
 
 /// The 20-byte packed little-endian location message.
@@ -99,7 +106,9 @@ public struct GeoFix: Sendable, Hashable, Codable {
 /// camera records it as the EXIF GPS date/time. Pass the time of sending
 /// (as Canon Camera Connect does), not the fix's capture time: a
 /// significant-change fix can be hours old while still being the best known
-/// position.
+/// position. Times outside what a `u32` holds are clamped.
+///
+/// Pass only valid fixes (see `GeoFix.isValid`).
 public enum GeoPacket {
     public static let header: UInt8 = 0x04
     public static let length = 20
@@ -114,8 +123,14 @@ public enum GeoPacket {
         data.appendLittleEndian(Float(abs(fix.longitude)))
         data.append(UInt8(ascii: altitude < 0 ? "-" : "+"))
         data.appendLittleEndian(Float(abs(altitude)))
-        data.appendLittleEndian(UInt32(clamping: Int64(date.timeIntervalSince1970.rounded(.down))))
+        data.appendLittleEndian(unixTime(date))
         return data
+    }
+
+    static func unixTime(_ date: Date) -> UInt32 {
+        let seconds = date.timeIntervalSince1970.rounded(.down)
+        guard seconds.isFinite else { return 0 }
+        return UInt32(min(max(seconds, 0), Double(UInt32.max)))
     }
 }
 

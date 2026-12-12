@@ -21,17 +21,29 @@ nonisolated enum BLEError: LocalizedError, Sendable {
     }
 }
 
+extension Error {
+    /// The camera disconnected, as opposed to an operation failing on a live link.
+    var isDisconnect: Bool {
+        if case .disconnected? = self as? BLEError { true } else { false }
+    }
+}
+
 /// async/await wrapper around one connected `CBPeripheral`.
 ///
 /// CoreBluetooth delivers callbacks on the main queue (see `CameraBLEManager`),
 /// so the delegate conformance is main-actor isolated. Operations are strictly
 /// sequential: exactly one continuation can be pending at a time.
+///
+/// Once invalidated (on disconnect, or when an operation times out) the link
+/// stays dead: every later operation throws `failure`. After a timeout the
+/// camera's late reply could otherwise complete the next operation.
 final class PeripheralLink: NSObject {
     let peripheral: CBPeripheral
-    var identifier: UUID { peripheral.identifier }
+    /// Why the link was invalidated; `nil` while it's usable.
+    private(set) var failure: (any Error)?
 
     private var characteristics: [CBUUID: CBCharacteristic] = [:]
-    private var indicationStreams: [String: AsyncStream<Data>.Continuation] = [:]
+    private var indicationStreams: [CBUUID: AsyncStream<Data>.Continuation] = [:]
     private var pending: Pending?
     private var nextOperationID = 0
 
@@ -73,14 +85,15 @@ final class PeripheralLink: NSObject {
     func indications(from uuid: String) async throws -> AsyncStream<Data> {
         let characteristic = try characteristic(uuid)
         let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
-        indicationStreams[characteristic.uuid.uuidString]?.finish()
-        indicationStreams[characteristic.uuid.uuidString] = continuation
+        indicationStreams[characteristic.uuid]?.finish()
+        indicationStreams[characteristic.uuid] = continuation
         try await perform { peripheral.setNotifyValue(true, for: characteristic) }
         return stream
     }
 
     /// Fails any in-flight operation and ends all indication streams.
     func invalidate(_ error: any Error = BLEError.disconnected) {
+        if failure == nil { failure = error }
         if let pending { resolve(pending.id, .failure(error)) }
         indicationStreams.values.forEach { $0.finish() }
         indicationStreams.removeAll()
@@ -96,6 +109,7 @@ final class PeripheralLink: NSObject {
     }
 
     private func perform(timeout: Duration = .seconds(15), _ start: () -> Void) async throws {
+        if let failure { throw failure }
         guard pending == nil else { throw BLEError.busy }
         guard peripheral.state == .connected else { throw BLEError.disconnected }
         nextOperationID += 1
@@ -103,8 +117,8 @@ final class PeripheralLink: NSObject {
         try await withCheckedThrowingContinuation { continuation in
             let timeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: timeout)
-                guard !Task.isCancelled else { return }
-                self?.resolve(id, .failure(BLEError.timeout))
+                guard !Task.isCancelled, let self, self.pending?.id == id else { return }
+                self.invalidate(BLEError.timeout)
             }
             pending = Pending(id: id, continuation: continuation, timeout: timeoutTask)
             start()
@@ -151,6 +165,6 @@ extension PeripheralLink: @MainActor CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
                     error: (any Error)?) {
         guard error == nil, let value = characteristic.value else { return }
-        indicationStreams[characteristic.uuid.uuidString]?.yield(value)
+        indicationStreams[characteristic.uuid]?.yield(value)
     }
 }

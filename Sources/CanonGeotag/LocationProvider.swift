@@ -3,23 +3,28 @@ import Observation
 import CanonProtocol
 import GeotagPolicy
 
-/// Supplies `GeoFix`es from significant-location-change monitoring (always
-/// on; it also relaunches the app in the background) and from on-demand GPS
-/// via `CLLocationUpdate.liveUpdates`.
+/// Supplies `GeoFix`es from significant-location-change monitoring (on while
+/// a camera is paired; it also relaunches the app in the background) and from
+/// on-demand GPS via `CLLocationUpdate.liveUpdates`.
 @Observable
 final class LocationProvider: NSObject {
     private(set) var authorization: CLAuthorizationStatus
     private(set) var isPrecise = true
     private(set) var latest: GeoFix?
-    private(set) var isUsingGPS = false
+    /// GPS runs in progress. A cancelled run can still be winding down when
+    /// its replacement starts, so this counts rather than flags.
+    private var gpsRuns = 0
+    var isUsingGPS: Bool { gpsRuns > 0 }
 
     /// Every fix from every source, in order. Single consumer.
     @ObservationIgnored let fixes: AsyncStream<GeoFix>
     @ObservationIgnored private let fixContinuation: AsyncStream<GeoFix>.Continuation
     @ObservationIgnored private let manager = CLLocationManager()
-    /// Held for the app's lifetime: declares that we need Always authorization
-    /// and keeps background `liveUpdates` working (iOS 18+).
+    /// Held while tracking: declares that we need Always authorization and
+    /// keeps background `liveUpdates` working (iOS 18+).
     @ObservationIgnored private var serviceSession: CLServiceSession?
+    /// A camera is paired, so its position matters even in the background.
+    @ObservationIgnored private var isTracking = false
 
     override init() {
         (fixes, fixContinuation) = AsyncStream.makeStream(of: GeoFix.self, bufferingPolicy: .bufferingNewest(16))
@@ -31,14 +36,21 @@ final class LocationProvider: NSObject {
 
     var isAuthorizedAlways: Bool { authorization == .authorizedAlways }
 
-    /// Restarts significant-change monitoring. Call on every launch, including
-    /// background relaunches for a queued location event.
-    func start() {
-        manager.allowsBackgroundLocationUpdates = true
-        manager.pausesLocationUpdatesAutomatically = false
-        if authorization != .notDetermined { requestAuthorization() }
-        if let location = manager.location { publish(location) }
-        startSignificantChanges()
+    /// Runs significant-change monitoring while a camera is paired, and stops
+    /// it otherwise. Call on every launch, including background relaunches for
+    /// a queued location event, and whenever the paired camera changes.
+    func setTracking(_ tracking: Bool) {
+        isTracking = tracking
+        if tracking {
+            manager.allowsBackgroundLocationUpdates = true
+            manager.pausesLocationUpdatesAutomatically = false
+            if authorization != .notDetermined { requestAuthorization() }
+            if let location = manager.location { publish(location) }
+        } else {
+            serviceSession?.invalidate()
+            serviceSession = nil
+        }
+        updateSignificantChanges()
     }
 
     /// Declares the Always requirement. Core Location shows When In Use first
@@ -51,14 +63,15 @@ final class LocationProvider: NSObject {
 
     /// Runs GPS until a fix within `accuracy` metres arrives or `limit` passes.
     func preciseFix(accuracy: CLLocationAccuracy = 30, limit: Duration = .seconds(20)) async {
-        isUsingGPS = true
-        defer { isUsingGPS = false }
+        gpsRuns += 1
+        defer { gpsRuns -= 1 }
         let updates = Task {
             do {
                 for try await update in CLLocationUpdate.liveUpdates(.otherNavigation) {
                     guard let location = update.location else { continue }
                     publish(location)
-                    if location.horizontalAccuracy <= accuracy { return }
+                    // Negative accuracy marks an invalid location.
+                    if (0...accuracy).contains(location.horizontalAccuracy) { return }
                 }
             } catch {}
         }
@@ -74,35 +87,38 @@ final class LocationProvider: NSObject {
         deadline.cancel()
     }
 
-    /// Streams GPS fixes until the calling task is cancelled.
+    /// Streams GPS fixes until the calling task is cancelled. GPS reports
+    /// about once a second; only fixes that tell the camera something new
+    /// (see `FixPolicy.addsInformation`) are published.
     func continuousUpdates() async {
-        isUsingGPS = true
-        defer { isUsingGPS = false }
+        gpsRuns += 1
+        defer { gpsRuns -= 1 }
         do {
             for try await update in CLLocationUpdate.liveUpdates(.otherNavigation) {
-                if let location = update.location { publish(location) }
+                if let location = update.location { publish(location, onlyIfNew: true) }
             }
         } catch {}
     }
 
-    private func startSignificantChanges() {
+    private func updateSignificantChanges() {
         guard CLLocationManager.significantLocationChangeMonitoringAvailable() else { return }
-        switch authorization {
-        case .authorizedAlways, .authorizedWhenInUse:
+        let authorized = authorization == .authorizedAlways || authorization == .authorizedWhenInUse
+        if isTracking, authorized {
             manager.startMonitoringSignificantLocationChanges()
-        default:
-            break
+        } else {
+            manager.stopMonitoringSignificantLocationChanges()
         }
     }
 
     private func authorizationChanged(_ status: CLAuthorizationStatus, precise: Bool) {
         authorization = status
         isPrecise = precise
-        startSignificantChanges()
+        updateSignificantChanges()
     }
 
-    private func publish(_ location: CLLocation) {
-        guard location.horizontalAccuracy >= 0 else { return }
+    /// Makes `location` the latest fix unless it's invalid or older than the
+    /// latest, or, with `onlyIfNew`, adds nothing to it.
+    private func publish(_ location: CLLocation, onlyIfNew: Bool = false) {
         let fix = GeoFix(
             latitude: location.coordinate.latitude,
             longitude: location.coordinate.longitude,
@@ -110,7 +126,12 @@ final class LocationProvider: NSObject {
             horizontalAccuracy: location.horizontalAccuracy,
             timestamp: location.timestamp
         )
-        if let latest, latest.timestamp > fix.timestamp { return }
+        guard fix.isValid else { return }
+        if let latest {
+            let elapsed = fix.timestamp.timeIntervalSince(latest.timestamp)
+            if elapsed < 0 { return }
+            if onlyIfNew, !FixPolicy.addsInformation(fix, over: latest, elapsed: elapsed) { return }
+        }
         latest = fix
         fixContinuation.yield(fix)
     }
@@ -126,8 +147,17 @@ extension LocationProvider: CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        Task { @MainActor in locations.forEach(self.publish) }
+        Task { @MainActor in for location in locations { self.publish(location) } }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: any Error) {}
+}
+
+extension GeoFix {
+    private static let coordinateFormat = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(5))
+
+    /// "38.72230, -9.13930"
+    var coordinateText: String {
+        "\(latitude.formatted(Self.coordinateFormat)), \(longitude.formatted(Self.coordinateFormat))"
+    }
 }

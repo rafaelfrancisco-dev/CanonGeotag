@@ -17,7 +17,7 @@ struct ContentView: View {
                 locationSection
                 modeSection
                 Section {
-                    NavigationLink("Activity") { ActivityLogView(coordinator: coordinator) }
+                    NavigationLink("Activity") { ActivityLogView(log: coordinator.activity) }
                 } footer: {
                     Text("Keep CanonGeotag in the app switcher. If you force-quit it, iOS won't relaunch it when the camera turns on.")
                 }
@@ -35,14 +35,14 @@ struct ContentView: View {
                 Text(coordinator.state.title)
                     .multilineTextAlignment(.trailing)
             } label: {
-                Label(coordinator.cameraName ?? "Camera", systemImage: statusSymbol)
+                Label(coordinator.camera?.name ?? "Camera", systemImage: coordinator.state.symbol)
                     .symbolEffect(.pulse, isActive: coordinator.state == .connecting)
             }
             if coordinator.ble.power == .poweredOff {
                 Label("Turn on Bluetooth to connect", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
-            if coordinator.cameraName == nil {
+            if coordinator.camera == nil {
                 Button("Pair Camera", systemImage: "plus") { isPairing = true }
             } else {
                 Button("Forget Camera", systemImage: "trash", role: .destructive) {
@@ -54,8 +54,8 @@ struct ContentView: View {
 
     private var timeZoneSection: some View {
         let monitor = coordinator.timeZone
-        let phone = TimeZoneMonitor.offsetText(monitor.phoneZone.secondsFromGMT())
-        let camera = monitor.cameraOffset.map(TimeZoneMonitor.offsetText) ?? ""
+        let phone = TimeZonePolicy.offsetText(monitor.phoneOffset)
+        let camera = monitor.cameraOffset.map(TimeZonePolicy.offsetText) ?? ""
         return Section {
             Label {
                 VStack(alignment: .leading) {
@@ -118,17 +118,6 @@ struct ContentView: View {
             Text("Accuracy and Battery")
         } footer: {
             Text(coordinator.mode.summary)
-        }
-    }
-
-    private var statusSymbol: String {
-        switch coordinator.state {
-        case .noCamera: "camera"
-        case .waiting: "camera.badge.clock"
-        case .connecting: "antenna.radiowaves.left.and.right"
-        case .connected(true): "location.circle.fill"
-        case .connected(false): "checkmark.circle"
-        case .failed: "exclamationmark.triangle"
         }
     }
 
@@ -209,10 +198,10 @@ struct PairingView: View {
 }
 
 struct ActivityLogView: View {
-    let coordinator: GeotagCoordinator
+    let log: ActivityLog
 
     var body: some View {
-        List(coordinator.log.reversed()) { entry in
+        List(log.entries.reversed()) { entry in
             VStack(alignment: .leading) {
                 Text(entry.message)
                 Text(entry.date, format: .dateTime.day().month().hour().minute().second())
@@ -221,20 +210,13 @@ struct ActivityLogView: View {
             }
         }
         .overlay {
-            if coordinator.log.isEmpty {
+            if log.entries.isEmpty {
                 ContentUnavailableView("No Activity", systemImage: "list.bullet")
             }
         }
         .navigationTitle("Activity")
         .toolbar {
-            Button("Clear", systemImage: "trash") { coordinator.clearLog() }
+            Button("Clear", systemImage: "trash") { log.clear() }
         }
-    }
-}
-
-private extension GeoFix {
-    var coordinateText: String {
-        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(5))
-        return "\(latitude.formatted(format)), \(longitude.formatted(format))"
     }
 }

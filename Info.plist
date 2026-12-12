@@ -14,6 +14,6 @@
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>Your location is sent to your Canon camera so it can geotag your photos.</string>
     <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-    <string>Allow "Always" so CanonGeotag can keep geotagging your photos in the background, even when the app isn't open. It uses low-power significant location changes to save battery.</string>
+    <string>Allow "Always" so CanonGeotag can keep geotagging your photos in the background, even when the app isn't open. In the background it relies on low-power location changes, and uses GPS only while your camera is connected.</string>
 </dict>
 </plist>

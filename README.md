@@ -74,16 +74,21 @@ Package.swift                 App package (xtool)
 xtool.yml / Info.plist        Bundle ID, background modes, usage strings
 Packages/CanonProtocol/       Local package with two libraries, both tested with Swift Testing on macOS:
   CanonProtocol               Pure-Swift protocol: UUIDs, packet encoding, handshake
-  GeotagPolicy                The app's decisions: when to send a fix, when to run GPS, pairing
-                              timeout, time-zone reminders, location modes
+  GeotagPolicy                The app's decisions: when to send a fix, when to run GPS, when to
+                              retry a failed connection, pairing timeout, time-zone reminders,
+                              location modes
 Sources/CanonGeotag/
   AppDelegate.swift           Recreates managers on every (background) launch
   CameraBLEManager.swift      CBCentralManager, state restoration, pending connects, pairing scan
   PeripheralLink.swift        async/await wrapper around a connected CBPeripheral
-  LocationProvider.swift      Significant changes + on-demand GPS
-  GeotagCoordinator.swift     Connection session, handshake, location → camera
+  LocationProvider.swift      Significant changes (while a camera is paired) + on-demand GPS
+  GeotagCoordinator.swift     Pairing, reconnecting and retries; runs a session per connection
+  CameraSession.swift         One connection: handshake, then location → camera
+  AppSettings.swift           Settings kept in UserDefaults (paired camera, mode, app identity)
+  Notifier.swift              Local notifications (camera connected, time-zone reminder)
   TimeZoneMonitor.swift       Reminds you to update the camera's time zone after travel or DST
-  EventLog.swift              Persistent activity log (for checking background behaviour)
+  ActivityLog.swift           The activity list shown in the app
+  EventLog.swift              Persists the activity log (for checking background behaviour)
   ContentView.swift           SwiftUI UI: status, pairing, mode picker, activity log
 ```
 

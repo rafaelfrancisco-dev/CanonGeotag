@@ -1,7 +1,6 @@
 import Foundation
 import Observation
 import UIKit
-import UserNotifications
 import GeotagPolicy
 
 /// Tracks whether the paired camera's time zone setting still matches the phone.
@@ -16,26 +15,31 @@ final class TimeZoneMonitor {
     /// UTC offset the camera is assumed to be set to; `nil` when no camera is paired.
     private(set) var cameraOffset: Int?
     private(set) var phoneZone = TimeZone.current
+    /// Stored, not derived from `phoneZone`: a daylight saving change keeps the
+    /// zone but changes the offset, and views must still update.
+    private(set) var phoneOffset = TimeZone.current.secondsFromGMT()
 
     var needsCameraUpdate: Bool {
-        TimeZonePolicy.needsCameraUpdate(cameraOffset: cameraOffset, phoneOffset: phoneZone.secondsFromGMT())
+        TimeZonePolicy.needsCameraUpdate(cameraOffset: cameraOffset, phoneOffset: phoneOffset)
     }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private let notifier: Notifier
 
     private enum Keys {
         static let cameraOffset = "cameraTimeZoneOffset"
         static let notifiedOffset = "notifiedTimeZoneOffset"
     }
 
-    init() {
+    init(notifier: Notifier) {
+        self.notifier = notifier
         cameraOffset = defaults.object(forKey: Keys.cameraOffset) as? Int
     }
 
     /// The camera is set to the phone's zone: at pairing, or after the user updates it.
     func markCameraMatchesPhone() {
         refreshPhoneZone()
-        setCameraOffset(phoneZone.secondsFromGMT())
+        setCameraOffset(phoneOffset)
     }
 
     func forgetCamera() {
@@ -59,30 +63,27 @@ final class TimeZoneMonitor {
         }
     }
 
-    func requestNotificationPermission() async {
-        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
-    }
-
-    /// Notifies once per new offset.
+    /// Notifies once per new offset. The offset counts as notified only once
+    /// the notification is added, so a reminder isn't lost while notifications
+    /// aren't allowed yet.
     private func check() async {
         refreshPhoneZone()
-        let offset = phoneZone.secondsFromGMT()
+        let offset = phoneOffset
         let notified = defaults.object(forKey: Keys.notifiedOffset) as? Int
         guard TimeZonePolicy.shouldNotify(cameraOffset: cameraOffset, phoneOffset: offset, notifiedOffset: notified)
         else { return }
-        defaults.set(offset, forKey: Keys.notifiedOffset)
-
-        let content = UNMutableNotificationContent()
-        content.title = "Update your camera's time zone"
-        content.body = "Your phone is now on \(Self.city(phoneZone)) time (\(Self.offsetText(offset))). "
+        let body = "Your phone is now on \(Self.city(phoneZone)) time (\(TimeZonePolicy.offsetText(offset))). "
             + "On the camera, open Date/Time/Zone so photo times stay correct. Locations are unaffected."
-        let request = UNNotificationRequest(identifier: "timezone", content: content, trigger: nil)
-        try? await UNUserNotificationCenter.current().add(request)
+        if await notifier.showTimeZoneReminder(body: body) {
+            defaults.set(offset, forKey: Keys.notifiedOffset)
+        }
     }
 
     private func refreshPhoneZone() {
         let current = TimeZone.current
         if current != phoneZone { phoneZone = current }
+        let offset = current.secondsFromGMT()
+        if offset != phoneOffset { phoneOffset = offset }
     }
 
     private func setCameraOffset(_ offset: Int?) {
@@ -92,9 +93,6 @@ final class TimeZoneMonitor {
     }
 
     // MARK: Formatting
-
-    /// "UTC+5:30", matching the camera's Date/Time/Zone menu.
-    static func offsetText(_ seconds: Int) -> String { TimeZonePolicy.offsetText(seconds) }
 
     /// Localized city for a zone, e.g. "Lisbon".
     static func city(_ zone: TimeZone) -> String {
